@@ -303,14 +303,14 @@ describe("fetchZcodePlanBalance", () => {
     expect(error.message).not.toContain(body);
   });
 
-  it("keeps active plans and normalizes string units", async () => {
+  it("preserves active and inactive plan ownership while normalizing status and string units", async () => {
     proxyAwareFetch.mockResolvedValueOnce(
       jsonResponse({
         code: 0,
         data: {
           plans: [
             { plan_id: "p1", name: "ZCode Weekend Build", status: "active" },
-            { plan_id: "p2", status: "expired" },
+            { plan_id: "p2", status: " EXPIRED " },
           ],
           balances: [
             {
@@ -328,7 +328,9 @@ describe("fetchZcodePlanBalance", () => {
 
     const result = await fetchZcodePlanBalance({ zcodeJwt: "jwt-x", deviceMid: DEVICE_MID });
 
-    expect(result.plans).toHaveLength(1);
+    // Inactive instances must survive mapping for downstream ownership resolution.
+    expect(result.plans).toHaveLength(2);
+    expect(result.plans[1]).toMatchObject({ planId: "p2", status: "expired" });
     expect(result.plans[0].planId).toBe("p1");
     expect(result.plans[0].name).toBe("ZCode Weekend Build");
     expect(result.balances).toHaveLength(1);
@@ -366,8 +368,37 @@ describe("fetchZcodePlanBalance", () => {
     expect(result.balances[1].remainingUnits).toBe(800);
   });
 
-  it("empty data yields empty arrays", async () => {
-    proxyAwareFetch.mockResolvedValueOnce(jsonResponse({ code: 0, data: null }));
+  it.each([null, {}, { plans: [] }, { plans: [], balances: {} }, { plans: {}, balances: [] }])("rejects malformed successful balance data: %j", async (data) => {
+    proxyAwareFetch.mockResolvedValueOnce(jsonResponse({ code: 0, data }));
+
+    await expect(fetchZcodePlanBalance({ zcodeJwt: "jwt-x", deviceMid: DEVICE_MID }))
+      .rejects.toMatchObject({ kind: "transport", status: 200 });
+  });
+
+  it("normalizes active status without losing scheduled snake_case entitlements", async () => {
+    proxyAwareFetch.mockResolvedValueOnce(jsonResponse({ code: 0, data: {
+      server_time: 1795095201,
+      plans: [{
+        name: "ZCODE GLOBAL BUILD", status: " ACTIVE ", plan_id: "zcode-v3-start-plan-1119",
+        starts_at: 1795094303, ends_at: 1795136400,
+        entitlements: [{ show_name: "GLM-5.3-Flash", period: "one_time", effective_at: 1795100400 }],
+      }],
+      balances: [],
+    } }));
+
+    const result = await fetchZcodePlanBalance({ zcodeJwt: "jwt-x", deviceMid: DEVICE_MID });
+
+    expect(result.serverTime).toBe(1795095201);
+    expect(result.plans).toHaveLength(1);
+    expect(result.plans[0]).toMatchObject({
+      name: "ZCODE GLOBAL BUILD", status: "active", endsAt: "2026-11-20T01:00:00.000Z",
+      entitlements: [{ show_name: "GLM-5.3-Flash", period: "one_time", effective_at: 1795100400 }],
+    });
+    expect(result.balances).toEqual([]);
+  });
+
+  it("valid empty arrays remain a successful empty balance", async () => {
+    proxyAwareFetch.mockResolvedValueOnce(jsonResponse({ code: 0, data: { plans: [], balances: [] } }));
 
     const result = await fetchZcodePlanBalance({ zcodeJwt: "jwt-x", deviceMid: DEVICE_MID });
 

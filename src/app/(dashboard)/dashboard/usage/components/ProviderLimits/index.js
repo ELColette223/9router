@@ -1562,7 +1562,8 @@ export default function ProviderLimits() {
                 )}
                 {glmZcode && (() => {
                   const codingPlan = glmZcode.codingPlan || {};
-                  const balance = codingPlan.balance || { status: "unavailable", activeWeekendBucketCount: 0, error: null };
+                  const balance = codingPlan.balance || { status: "unavailable", activeBucketCount: 0, error: null };
+                  const plans = codingPlan.plans || [];
                   const gate = codingPlan.gate || {};
                   const fiveHourCount = glmZcode.resets?.fiveHour?.count ?? 0;
                   const weekCount = glmZcode.resets?.week?.count ?? 0;
@@ -1574,23 +1575,38 @@ export default function ProviderLimits() {
                         <span className="material-symbols-outlined text-[13px]">account_balance_wallet</span>
                         <span>ZCode Coding Plan</span>
                       </p>
+                      {plans.map((plan, index) => (
+                        <div key={`${plan.name}:${plan.endsAt}:${index}`} className="mt-1">
+                          <p className="font-medium text-text-primary">{plan.name}</p>
+                          {plan.models?.length > 0 && <p>{plan.models.join(" · ")}</p>}
+                          {plan.status === "pending" && (
+                            <p><span>Quota starts:</span>{" "}<span>{formatCreditDate(plan.effectiveAt)}</span></p>
+                          )}
+                          {plan.status === "refreshable" && <p>Quota is due. Awaiting balance update.</p>}
+                          {plan.endsAt && (
+                            <p><span>Plan expires:</span>{" "}<span>{formatCreditDate(plan.endsAt)}</span></p>
+                          )}
+                        </div>
+                      ))}
                       {balance.status === "available" ? (
-                        balance.activeWeekendBucketCount > 0 ? (
+                        balance.activeBucketCount > 0 ? (
                           <p>
-                            <span>Bonus quota:</span>{" "}
-                            <span>{balance.activeWeekendBucketCount}</span>{" "}
+                            <span>Plan quota:</span>{" "}
+                            <span>{balance.activeBucketCount}</span>{" "}
                             <span>active bucket(s) shown above.</span>
                           </p>
+                        ) : plans.length > 0 ? (
+                          <p>Awaiting plan balance.</p>
                         ) : (
-                          <p>No active Weekend bonus quota.</p>
+                          <p>No active ZCode plan.</p>
                         )
                       ) : balance.status === "error" ? (
                         <p>
-                          <span>Bonus quota could not be loaded:</span>{" "}
+                          <span>Plan quota could not be loaded:</span>{" "}
                           <span>{balance.error}</span>
                         </p>
                       ) : (
-                        <p>Bonus quota status is waiting for the next refresh.</p>
+                        <p>Plan quota status is waiting for the next refresh.</p>
                       )}
                       <p>
                         <span>Reset opportunities:</span>{" "}

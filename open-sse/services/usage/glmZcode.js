@@ -198,8 +198,9 @@ function zcodeSourceHeaders({ deviceMid }) {
 }
 
 /**
- * GET billing/balance — active plans + per-bucket usage for a ZCode OAuth JWT and device identity.
- * Only status === "active" plans are kept; units normalized via toFiniteNumber.
+ * GET billing/balance — plan instances + per-bucket usage for a ZCode OAuth JWT and device identity.
+ * Preserve inactive instances for unambiguous bucket ownership; maintenance filters
+ * displayable active plans. Status is normalized; units use toFiniteNumber.
  */
 export async function fetchZcodePlanBalance({ zcodeJwt, deviceMid, proxyOptions = null }) {
   if (typeof zcodeJwt !== "string" || !zcodeJwt.trim() || typeof deviceMid !== "string" || !deviceMid.trim()) {
@@ -213,13 +214,17 @@ export async function fetchZcodePlanBalance({ zcodeJwt, deviceMid, proxyOptions 
   );
   const { data } = unwrapZcodeEnvelope(json, status);
 
-  const plans = (Array.isArray(data?.plans) ? data.plans : [])
-    .filter((plan) => plan?.status === "active")
+  if (!Array.isArray(data?.plans) || !Array.isArray(data?.balances)) {
+    throw new ZcodeApiError("ZCode balance returned malformed plan data", { kind: "transport", status });
+  }
+
+  const plans = data.plans
+    .filter((plan) => plan && typeof plan === "object" && !Array.isArray(plan))
     .map((plan) => ({
       userPlanId: plan.user_plan_id ?? null,
       planId: plan.plan_id ?? null,
       name: plan.name ?? null,
-      status: plan.status ?? null,
+      status: typeof plan.status === "string" ? plan.status.trim().toLowerCase() : null,
       startsAt: parseResetTime(plan.starts_at),
       endsAt: parseResetTime(plan.ends_at),
       entitlements: Array.isArray(plan.entitlements) ? plan.entitlements : [],

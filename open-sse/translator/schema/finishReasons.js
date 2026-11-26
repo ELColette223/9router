@@ -47,7 +47,6 @@ export const GEMINI_FINISH = {
   OTHER: "OTHER",
 };
 
-// Client-format (post-translation) finish_reasons whose empty output is LEGITIMATE and would
-// recur on every candidate — so an empty stream ending in one of these must NOT be retried.
-// The empty-content failover retries every other content-less finish by default (fail-open).
-export const NO_RETRY_EMPTY_FINISH = new Set([OPENAI_FINISH.CONTENT_FILTER]);
+// Empty finishes are retryable for combo candidates, including content_filter: another
+// model may produce a usable answer. The last candidate is always returned unchanged.
+export const NO_RETRY_EMPTY_FINISH = new Set();

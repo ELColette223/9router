@@ -10,8 +10,8 @@
 //
 // The signal is STRUCTURAL, not an enum: "the stream ended and no content frame was ever
 // released". That covers MALFORMED_FUNCTION_CALL, any future Gemini abort reason, and a
-// stream that simply dies — with no reason vocabulary to keep in sync. The finish-reason
-// enum is used only in the inverse: to NOT retry a legitimately-empty content-filter block.
+// stream that simply dies — with no reason vocabulary to keep in sync. In a combo,
+// an empty content-filter/refusal also falls through when another candidate is available.
 
 import {
   NO_RETRY_EMPTY_FINISH, OPENAI_FINISH, RESPONSES_STATUS, RESPONSES_INCOMPLETE_REASON,
@@ -49,7 +49,7 @@ export function deltaHasClientContent(delta) {
 // cannot read never shows content: every combo member would be judged "empty" and called in
 // turn, and the LAST one returned. Every format gets the same rule: answer text and tool calls
 // are content; reasoning / thinking is not (as reasoning_content is not). Finish reasons are
-// reported in the hub (OpenAI) vocabulary so isNoRetryFinish applies to every format.
+// reported in the hub (OpenAI) vocabulary for combo fallback across all client formats.
 const nonEmptyString = (s) => typeof s === "string" && s.length > 0;
 
 // Anthropic Messages event.
@@ -72,7 +72,7 @@ function inspectClaudeEvent(obj) {
 
 // OpenAI Responses event. Tool calls are function_call / custom_tool_call output items or
 // their argument deltas. Terminal events: completed → stop; incomplete → content_filter
-// (no-retry) or length by incomplete_details.reason; failed → "failed" (retryable).
+// or length by incomplete_details.reason; failed → "failed".
 const RESPONSES_TOOL_ITEMS = new Set([RESPONSES_ITEM.FUNCTION_CALL, RESPONSES_ITEM.CUSTOM_TOOL_CALL]);
 const RESPONSES_INCOMPLETE_FINISH = {
   [RESPONSES_INCOMPLETE_REASON.CONTENT_FILTER]: OPENAI_FINISH.CONTENT_FILTER,
@@ -136,9 +136,8 @@ export function scanSSEBuffer(text, state = { sawContent: false, finishReason: n
   return state;
 }
 
-// True when a finished, content-less stream should NOT be retried because the emptiness
-// is legitimate and would recur on every candidate (safety / recitation / blocklist /
-// prohibited-content). Everything else that finished empty is retryable.
+// Compatibility helper for the schema's non-retry empty finishes. Currently all empty
+// finishes are retryable in combos; the final candidate is returned as-is.
 export function isNoRetryFinish(finishReason) {
   if (!finishReason) return false;
   return NO_RETRY_EMPTY_FINISH.has(String(finishReason).toLowerCase());

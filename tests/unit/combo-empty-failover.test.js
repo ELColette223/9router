@@ -8,7 +8,7 @@ import {
   peekStreamForContent,
   reconstructStream,
 } from "../../open-sse/services/emptyFailover.js";
-import { NO_RETRY_EMPTY_FINISH } from "../../open-sse/translator/schema/finishReasons.js";
+import { isZeroContentResponse } from "../../open-sse/services/combo.js";
 
 // The combo cases below build real streaming responses; keep request-detail writes off disk.
 vi.mock("@/lib/usageDb.js", () => ({
@@ -81,10 +81,15 @@ describe("scanSSEBuffer latches", () => {
 });
 
 describe("isNoRetryFinish", () => {
-  it("content_filter → no retry", () => expect(isNoRetryFinish("content_filter")).toBe(true));
+  it("content_filter → retry in a combo", () => expect(isNoRetryFinish("content_filter")).toBe(false));
   it("stop → retry (false)", () => expect(isNoRetryFinish("stop")).toBe(false));
   it("null → false", () => expect(isNoRetryFinish(null)).toBe(false));
-  it("schema set holds content_filter", () => expect(NO_RETRY_EMPTY_FINISH.has("content_filter")).toBe(true));
+});
+
+describe("isZeroContentResponse", () => {
+  it("treats an empty Anthropic refusal as zero usable content", () => {
+    expect(isZeroContentResponse({ content: [], stop_reason: "refusal" })).toBe(true);
+  });
 });
 
 describe("peekStreamForContent", () => {
@@ -104,10 +109,10 @@ describe("peekStreamForContent", () => {
     expect(p.outcome).toBe("empty");
   });
 
-  it("content-filter empty → empty with content_filter reason (caller won't retry)", async () => {
+  it("content-filter empty → empty with retryable content_filter reason", async () => {
     const p = await peekStreamForContent(sseStream([ROLE, FILTER_STOP, DONE]));
     expect(p.outcome).toBe("empty");
-    expect(isNoRetryFinish(p.finishReason)).toBe(true);
+    expect(isNoRetryFinish(p.finishReason)).toBe(false);
   });
 
   it("deadline fail-open: slow first content → committed as content", async () => {
@@ -208,11 +213,11 @@ describe("inspectSSELine — Anthropic Messages client format", () => {
       { type: "error", error: { type: "api_error", message: "x" } },
     ]) expect(inspectSSELine(ev(o)).content).toBe(false);
   });
-  it("message_delta stop_reason maps to the hub vocabulary; refusal → content_filter (no-retry)", () => {
+  it("message_delta stop_reason maps to the hub vocabulary; refusal → retryable content_filter", () => {
     expect(inspectSSELine(ev({ type: "message_delta", delta: { stop_reason: "end_turn" } })).finishReason).toBe("stop");
     const refusal = inspectSSELine(ev({ type: "message_delta", delta: { stop_reason: "refusal" } })).finishReason;
     expect(refusal).toBe("content_filter");
-    expect(isNoRetryFinish(refusal)).toBe(true);
+    expect(isNoRetryFinish(refusal)).toBe(false);
   });
 });
 
@@ -260,10 +265,10 @@ describe("inspectSSELine — OpenAI Responses client format", () => {
     expect(r).toMatchObject({ content: false, finishReason: "stop" });
     expect(isNoRetryFinish(r.finishReason)).toBe(false);
   });
-  it("response.incomplete: content_filter → content_filter (no-retry); max_output_tokens → length", () => {
+  it("response.incomplete: content_filter → retryable content_filter; max_output_tokens → length", () => {
     const filtered = inspectSSELine(ev({ type: "response.incomplete", response: { status: "incomplete", incomplete_details: { reason: "content_filter" } } }));
     expect(filtered).toMatchObject({ content: false, finishReason: "content_filter" });
-    expect(isNoRetryFinish(filtered.finishReason)).toBe(true);
+    expect(isNoRetryFinish(filtered.finishReason)).toBe(false);
     const truncated = inspectSSELine(ev({ type: "response.incomplete", response: { status: "incomplete", incomplete_details: { reason: "max_output_tokens" } } }));
     expect(truncated.finishReason).toBe("length");
   });
@@ -285,7 +290,7 @@ describe("combo fall-through per client format (real combo.js + streaming pipeli
   await initTranslators();
 
   const LOG = { line: vi.fn(), errorLine: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
-  const memberResponse = async (frames, sourceFormat, targetFormat, model) => {
+  const memberResponse = async (frames, sourceFormat, targetFormat, model, comboCandidate = {}) => {
     const body = { model, stream: true, messages: [{ role: "user", content: "hi" }] };
     const { onStreamComplete, streamDetailId } = buildOnStreamComplete({
       provider: "openai", model, connectionId: "conn", apiKey: "sk-x", requestStartTime: Date.now(), body, stream: true,
@@ -295,7 +300,7 @@ describe("combo fall-through per client format (real combo.js + streaming pipeli
       providerResponse: new Response(sseStream(frames), { status: 200, headers: { "Content-Type": "text/event-stream" } }),
       provider: "openai", model, sourceFormat, targetFormat, body, stream: true, requestStartTime: Date.now(),
       connectionId: "conn", apiKey: "sk-x", streamController: createStreamController({ log: LOG, provider: "openai", model }),
-      onStreamComplete, streamDetailId, reqTag: "t", log: LOG,
+      onStreamComplete, streamDetailId, reqTag: "t", log: LOG, comboCandidate,
     });
     return res.response;
   };
@@ -304,7 +309,7 @@ describe("combo fall-through per client format (real combo.js + streaming pipeli
     const res = await handleComboChat({
       body: { messages: [{ role: "user", content: "hi" }] },
       models: memberFrames.map((_, i) => `openai/m${i}`),
-      handleSingleModel: async (_b, m) => { tried.push(m); return memberResponse(memberFrames[Number(m.slice(-1))], sourceFormat, targetFormat, m); },
+      handleSingleModel: async (_b, m, comboCandidate) => { tried.push(m); return memberResponse(memberFrames[Number(m.slice(-1))], sourceFormat, targetFormat, m, comboCandidate); },
       log: LOG, comboName: `c-${Math.random()}`, comboStrategy: "fallback",
     });
     return { out: await res.text(), tried };
@@ -312,6 +317,20 @@ describe("combo fall-through per client format (real combo.js + streaming pipeli
   const C = (t) => `data: {"id":"x","choices":[{"index":0,"delta":{"content":"${t}"},"finish_reason":null}]}\n\n`;
   const TOOL = `data: {"id":"xxxxxxxxxx","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"f","arguments":"{}"}}]},"finish_reason":null}]}\n\n`;
   const STOP = `data: {"id":"x","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n`;
+  const REFUSAL_EXPLANATION = "I cannot help with that.";
+  const claudeRefusal = (explanation = REFUSAL_EXPLANATION) => [
+    `data: ${JSON.stringify({ type: "message_start", message: { id: "msg_refusal", model: "claude-sonnet-5-5", role: "assistant", content: [], usage: { input_tokens: 127, output_tokens: 0 } } })}\n\n`,
+    `data: ${JSON.stringify({ type: "message_delta", delta: { stop_reason: "refusal", ...(explanation ? { stop_details: { type: "refusal", explanation } } : {}) }, usage: { input_tokens: 127, output_tokens: 0 } })}\n\n`,
+    `data: ${JSON.stringify({ type: "message_stop" })}\n\n`,
+  ];
+  const claudeText = (text) => [
+    `data: ${JSON.stringify({ type: "message_start", message: { id: "msg_ok", model: "claude-sonnet-5-5", role: "assistant", content: [], usage: { input_tokens: 127, output_tokens: 0 } } })}\n\n`,
+    `data: ${JSON.stringify({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } })}\n\n`,
+    `data: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text } })}\n\n`,
+    `data: ${JSON.stringify({ type: "content_block_stop", index: 0 })}\n\n`,
+    `data: ${JSON.stringify({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } })}\n\n`,
+    `data: ${JSON.stringify({ type: "message_stop" })}\n\n`,
+  ];
   // chat-format provider frames, translated per client format
   const clients = {
     "OpenAI chat": { sourceFormat: FORMATS.OPENAI },
@@ -351,11 +370,64 @@ describe("combo fall-through per client format (real combo.js + streaming pipeli
       });
     });
   }
-  it("OpenAI chat / Anthropic clients: a content_filter finish is NOT retried", async () => {
+  it("OpenAI chat / Anthropic clients: a content_filter finish falls through", async () => {
     for (const sourceFormat of [FORMATS.OPENAI, FORMATS.CLAUDE]) {
-      const { tried } = await combo([[ROLE, FILTER_STOP, DONE], [ROLE, C("from-m1"), STOP, DONE]], { sourceFormat });
-      expect(tried).toEqual(["openai/m0"]);
+      const { out, tried } = await combo([[ROLE, FILTER_STOP, DONE], [ROLE, C("from-m1"), STOP, DONE]], { sourceFormat });
+      expect(tried).toEqual(["openai/m0", "openai/m1"]);
+      expect(out).toContain("from-m1");
     }
+  });
+
+  it("a solo Claude refusal preserves its explanation and finish", async () => {
+    const response = await memberResponse(claudeRefusal(), FORMATS.OPENAI, FORMATS.CLAUDE, "openai/solo");
+    const out = await response.text();
+    expect(out).toContain(REFUSAL_EXPLANATION);
+    expect(out).toContain('"finish_reason":"content_filter"');
+  });
+
+  for (const [name, fmt] of Object.entries(clients)) {
+    describe(`${name} client: Claude refusal`, () => {
+      it("a non-final refusal with or without an explanation falls through", async () => {
+        for (const explanation of [REFUSAL_EXPLANATION, ""]) {
+          const { out, tried } = await combo([claudeRefusal(explanation), claudeText("from-m1")], { sourceFormat: fmt.sourceFormat, targetFormat: FORMATS.CLAUDE });
+          expect(tried).toEqual(["openai/m0", "openai/m1"]);
+          expect(out).toContain("from-m1");
+        }
+      });
+
+      it("the last refusal is returned as-is", async () => {
+        const { out, tried } = await combo([claudeRefusal(""), claudeRefusal()], { sourceFormat: fmt.sourceFormat, targetFormat: FORMATS.CLAUDE });
+        expect(tried).toEqual(["openai/m0", "openai/m1"]);
+        if (fmt.sourceFormat === FORMATS.OPENAI) expect(out).toContain(REFUSAL_EXPLANATION);
+        else expect(out).toContain("refusal");
+      });
+    });
+  }
+
+  it("a nested combo's final refusal still advances the outer combo", async () => {
+    const tried = [];
+    const response = await handleComboChat({
+      body: { messages: [{ role: "user", content: "hi" }] },
+      models: ["openai/nested", "openai/outer-good"],
+      handleSingleModel: async (_body, model, comboCandidate) => {
+        if (model === "openai/outer-good") {
+          tried.push(model);
+          return memberResponse(claudeText("outer-good"), FORMATS.OPENAI, FORMATS.CLAUDE, model, comboCandidate);
+        }
+        return handleComboChat({
+          body: _body,
+          models: ["openai/inner-refusal"],
+          handleSingleModel: async (_innerBody, innerModel, innerCandidate) => {
+            tried.push(innerModel);
+            return memberResponse(claudeRefusal(), FORMATS.OPENAI, FORMATS.CLAUDE, innerModel, innerCandidate);
+          },
+          log: LOG, comboName: "nested-refusal", comboStrategy: "fallback", comboCandidate,
+        });
+      },
+      log: LOG, comboName: "outer-refusal", comboStrategy: "fallback",
+    });
+    expect(tried).toEqual(["openai/inner-refusal", "openai/outer-good"]);
+    expect(await response.text()).toContain("outer-good");
   });
 
   // Responses provider + Responses client: same-format passthrough of Responses events.
@@ -388,10 +460,10 @@ describe("combo fall-through per client format (real combo.js + streaming pipeli
       expect((await combo([[CREATED, FC, COMPLETED], [CREATED, TEXT("from-m1"), COMPLETED]], RESP)).tried).toEqual(["openai/m0"]);
       expect((await combo([[CREATED, REASON, COMPLETED], [CREATED, TEXT("from-m1"), COMPLETED]], RESP)).tried).toEqual(["openai/m0", "openai/m1"]);
     });
-    it("response.incomplete (content_filter) is NOT retried", async () => {
+    it("response.incomplete (content_filter) falls through", async () => {
       const { out, tried } = await combo([[CREATED, FILTERED], [CREATED, TEXT("from-m1"), COMPLETED]], RESP);
-      expect(tried).toEqual(["openai/m0"]);
-      expect(out).toContain('"reason":"content_filter"');
+      expect(tried).toEqual(["openai/m0", "openai/m1"]);
+      expect(out).toContain("from-m1");
     });
   });
 });

@@ -143,7 +143,7 @@ export async function handleChat(request, clientRawRequest = null) {
       body,
       models: augmentedModels,
       handleSingleModel: withCapacityAdapterStripping(
-        (b, m) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey),
+        (b, m, comboCandidate) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey, null, comboCandidate),
         adapterAdded
       ),
       log,
@@ -175,7 +175,7 @@ export async function handleChat(request, clientRawRequest = null) {
       body,
       models: soloAugmented,
       handleSingleModel: withCapacityAdapterStripping(
-        (b, m) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey),
+        (b, m, comboCandidate) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey, null, comboCandidate),
         adapterAdded
       ),
       log,
@@ -190,7 +190,7 @@ export async function handleChat(request, clientRawRequest = null) {
 /**
  * Handle single model chat request
  */
-async function handleSingleModelChat(body, modelStr, clientRawRequest = null, request = null, apiKey = null, requestedModel = null) {
+async function handleSingleModelChat(body, modelStr, clientRawRequest = null, request = null, apiKey = null, requestedModel = null, comboCandidate = null) {
   const modelInfo = await getModelInfo(modelStr);
 
   // If provider is null, this might be a combo name - check and handle
@@ -238,12 +238,13 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
         body,
         models: augmentedModels,
         handleSingleModel: withCapacityAdapterStripping(
-          (b, m) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey),
+          (b, m, candidate) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey, null, candidate),
           adapterAdded
         ),
         log,
         comboName: modelStr,
         comboStrategy,
+        comboCandidate,
         comboStickyLimit,
         sessionId: nestedSessionId,
         smartPolicy: comboCfg.smartPolicy || "smart",
@@ -339,6 +340,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       pxpipeTransform: chatSettings.pxpipeEnabled ? await getPxpipeTransform() : null,
       onPxpipeEvent: appendPxpipeEvent,
       providerThinking,
+      comboCandidate,
       // Per-provider user overrides (custom headers / connect timeout) from settings
       providerOverrides: (chatSettings.providerOverrides || {})[provider] || null,
       // Detect source format by endpoint + body

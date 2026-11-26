@@ -1,8 +1,8 @@
 // GLM Zcode maintenance: piggybacks on usage polling (no scheduler). Requests reset
 // opportunities and auto-claims weekend plans when epoch gates are due, and enriches
-// the quota response with weekend buckets + reset/claim state. Fail-open: any error
-// degrades the enrichment, never breaks the quota response.
-import { randomUUID } from "node:crypto";
+// the quota response with all active billing plans + reset/claim state. Fail-open:
+// any error degrades the enrichment, never breaks the quota response.
+import { createHash, randomUUID } from "node:crypto";
 
 import { getProviderConnectionById, updateProviderConnection, getSettings, getOrCreateZcodeDeviceMid } from "@/lib/localDb";
 import {
@@ -117,7 +117,7 @@ async function runMaintenance(connection, proxyOptions) {
     if (isAuthError(error)) sessionExpired = true;
   }
 
-  // Display: weekend buckets require the OAuth JWT plus an installation-local device identity.
+  // Display: billing plans require the OAuth JWT plus an installation-local device identity.
   // Balance failures neither set nor clear the expired-session flag.
   try {
     balanceAttempted = true;
@@ -276,6 +276,10 @@ function summarizeResets(resets) {
   };
 }
 
+function displayPlanText(value) {
+  return typeof value === "string" ? value.replace(CONTROL_CHARS_RE, "").trim().slice(0, 200) : "";
+}
+
 function buildEnrichment({
   balance,
   balanceAttempted = false,
@@ -288,30 +292,78 @@ function buildEnrichment({
   nextOpportunityAt = null,
   nextClaimCheckAt = null,
 }) {
-  const weekendPlanIds = new Set(
-    (Array.isArray(balance?.plans) ? balance.plans : [])
-      .filter((plan) => plan?.planId != null && plan?.status === "active" && WEEKEND_PLAN_RE.test(plan?.name || ""))
-      .map((plan) => plan.planId),
-  );
+  const serverSeconds = typeof balance?.serverTime === "number" || typeof balance?.serverTime === "string"
+    ? Number(balance.serverTime) : NaN;
+  const serverMs = serverSeconds * 1000;
+  const referenceTime = serverSeconds > 0 && Number.isFinite(new Date(serverMs).getTime()) ? serverMs : Date.now();
+  const allPlans = Array.isArray(balance?.plans) ? balance.plans : [];
+  const activePlans = allPlans.filter((plan) => {
+    const endsAt = parseResetTime(plan?.endsAt);
+    return plan?.status === "active" && (!endsAt || Date.parse(endsAt) > referenceTime);
+  });
   const balanceBuckets = Array.isArray(balance?.balances) ? balance.balances : [];
-
+  const bucketsByPlan = new Map(activePlans.map((plan) => [plan, []]));
   const quotas = {};
+  let activeWeekendBucketCount = 0;
   for (const bucket of balanceBuckets) {
-    if (!weekendPlanIds.has(bucket?.planId)) continue;
+    const expiresAt = parseResetTime(bucket?.expiresAt);
+    if (expiresAt && Date.parse(expiresAt) <= referenceTime) continue;
+    // Prefer an exact instance match, including expired instances, before the
+    // product fallback. Never attach an expired instance's bucket to a new one.
+    const exactPlan = bucket?.userPlanId != null
+      ? allPlans.find((plan) => plan?.userPlanId === bucket.userPlanId) : null;
+    const candidates = exactPlan ? [exactPlan] : allPlans.filter((plan) =>
+      !(bucket?.userPlanId != null && plan?.userPlanId != null)
+      && bucket?.planId != null && plan?.planId === bucket.planId,
+    );
+    // Without instance IDs an ambiguous product match cannot be safely attributed.
+    const plan = candidates.length === 1 ? candidates[0] : null;
+    if (!bucketsByPlan.has(plan)) continue;
+    bucketsByPlan.get(plan).push(bucket);
+    const weekend = WEEKEND_PLAN_RE.test(plan.name || "");
+    if (weekend) activeWeekendBucketCount += 1;
+    const name = [weekend ? "Weekend" : displayPlanText(plan.name) || "ZCode plan", displayPlanText(bucket?.showName)]
+      .filter(Boolean).join(" · ");
+    // Opaque, stable keys retain equal display labels without exposing user IDs.
+    const identity = JSON.stringify([
+      plan.userPlanId, plan.planId, plan.startsAt, bucket?.bucketId,
+      bucket?.entitlementId, bucket?.showName, bucket?.meter, bucket?.unitType,
+      bucket?.periodStart, bucket?.periodEnd, bucket?.expiresAt,
+    ]);
+    const baseKey = `zcode:${createHash("sha256").update(identity).digest("hex")}`;
+    let key = baseKey;
+    let duplicate = 1;
+    while (Object.hasOwn(quotas, key)) key = `${baseKey}:${duplicate++}`;
     const total = bucket?.totalUnits ?? 0;
     const remaining = bucket?.remainingUnits ?? 0;
-    quotas[`Weekend · ${bucket?.showName}`] = {
+    quotas[key] = {
+      name,
       used: bucket?.usedUnits ?? 0,
       total,
       remaining,
       remainingPercentage: total > 0 ? (remaining / total) * 100 : 0,
-      resetAt: parseResetTime(bucket?.expiresAt),
+      resetAt: expiresAt,
       unlimited: false,
-      // Weekend grants are one-time: resetAt is a hard expiry, so the UI
-      // words it as "expires in" instead of a recurring reset countdown.
+      // Billing buckets have a hard expiry, not a guaranteed recurring refresh.
       recurring: false,
     };
   }
+  const plans = activePlans.map((plan) => {
+    const entitlements = Array.isArray(plan.entitlements) ? plan.entitlements : [];
+    const effectiveTimes = entitlements.map((entry) => parseResetTime(entry?.effective_at))
+      .filter(Boolean).map(Date.parse).filter((time) => Number.isFinite(time) && time > 0)
+      .sort((a, b) => a - b);
+    const nextEffective = effectiveTimes.find((time) => time > referenceTime);
+    const effectiveTime = nextEffective ?? effectiveTimes.at(-1);
+    return {
+      name: displayPlanText(plan.name) || "ZCode plan",
+      status: nextEffective != null ? "pending"
+        : bucketsByPlan.get(plan).length === 0 && effectiveTimes.length > 0 ? "refreshable" : "active",
+      effectiveAt: effectiveTime != null ? new Date(effectiveTime).toISOString() : null,
+      endsAt: parseResetTime(plan.endsAt),
+      models: [...new Set(entitlements.map((entry) => displayPlanText(entry?.show_name)).filter(Boolean))],
+    };
+  });
 
   return {
     quotas,
@@ -322,9 +374,11 @@ function buildEnrichment({
       },
       claim: { ...DEFAULT_CLAIM_STATE, ...(claimState || {}), autoClaim },
       codingPlan: {
+        plans,
         balance: {
           status: balanceSucceeded ? "available" : balanceAttempted ? "error" : "unavailable",
-          activeWeekendBucketCount: balanceBuckets.filter((bucket) => weekendPlanIds.has(bucket?.planId)).length,
+          activeBucketCount: Object.keys(quotas).length,
+          activeWeekendBucketCount,
           error: balanceError,
         },
         gate: {

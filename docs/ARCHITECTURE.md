@@ -237,7 +237,7 @@ flowchart TD
     Q -- No --> R[Return all unavailable]
 ```
 
-Fallback decisions are driven by `open-sse/services/accountFallback.js` using status codes and error-message heuristics.
+Account fallback decisions are driven by `open-sse/services/accountFallback.js` using status codes and error-message heuristics. Combo model fallback additionally checks successful responses in `open-sse/services/combo.js`: a 2xx JSON answer with no usable content, or an SSE stream with no answer text/tool call before completion, advances to the next model. This includes Claude `stop_reason: "refusal"` (mapped to `content_filter`) even when Anthropic supplies an explanation: non-final combo candidates omit that explanation from the translated stream so the empty-content peek does not mistake it for an answer. The last combo member is returned as-is (including nested combos with no remaining outer candidate), and solo requests do not use this suppression. The SSE peek has a deadline; a stream that does not finish within it is committed and replayed without dropping buffered bytes.
 
 ## OAuth Onboarding and Token Refresh Lifecycle
 
@@ -517,9 +517,10 @@ Translations are selected dynamically based on source payload shape and provider
 
 `runGlmZcodeMaintenance()` in `src/shared/services/glmZcodeMaintenance.js` enriches only GLM OAuth usage results with `raw.zcode`; API-key GLM and `glm-cn` usage remain unchanged. It is fail-open: status, balance, reset-opportunity, claim-preview, and persistence errors never prevent the base quota response.
 
-- `raw.zcode.codingPlan.balance` reports non-sensitive plan-balance state: `available` means the balance request completed (including zero active Weekend buckets), `error` carries only the safe error message, and `unavailable` means a last-resort fallback did not attempt the request. `activeWeekendBucketCount` uses the same active Weekend-plan filter as the injected quota rows.
+- `raw.zcode.codingPlan.balance` reports non-sensitive plan-balance state: `available` means the balance request completed with valid plans/balances arrays (including empty arrays), `error` carries only the safe error message, and `unavailable` means a last-resort fallback did not attempt the request. `activeBucketCount` counts all displayed active-plan buckets, irrespective of plan name; `activeWeekendBucketCount` remains the Weekend-only subset. Bucket association prefers user-plan instance identity over product identity; inactive plan instances are retained internally to detect ambiguity. Ambiguous associations, expired plans, and buckets whose expiry is at or before the reference time are excluded. Opaque unique quota keys prevent same-label buckets from overwriting one another.
+- `raw.zcode.codingPlan.plans` exposes only bounded display names/model labels, status, effectiveAt and endsAt. Entitlement `effective_at` is compared with response `server_time` (local clock fallback): future entitlements are `pending`; past positive effective times without a bucket are `refreshable`; zero means immediate. Active plans without buckets still appear, including ZCODE GLOBAL BUILD. Display is independent of the unchanged Weekend-only automatic/manual claim selection.
 - `raw.zcode.codingPlan.gate` carries final maintenance-cycle `nextOpportunityAt` and `nextClaimCheckAt` epoch-millisecond values. These are resolved server cooldowns/configured backoffs or persisted gate values; no device MID, JWT, credentials, headers, response bodies, or API error metadata are exposed.
-- The dashboard's `ProviderLimits` GLM OAuth card always renders a compact **ZCode Coding Plan** panel below quota rows. It explains Weekend bonus availability, reset counts, claim availability/auto-claim state, and non-null reset/claim gate timings. Gate times at or before the browser clock read `Checking now`; other quota countdowns keep their existing expiry wording.
+- The dashboard's `ProviderLimits` GLM OAuth card always renders a compact **ZCode Coding Plan** panel below quota rows. It shows active plan names, model labels, scheduled quota start/expiry times, available balance buckets, reset counts, claim availability/auto-claim state, and non-null reset/claim gate timings. Gate times at or before the browser clock read `Checking now`; other quota countdowns keep their existing expiry wording.
 
 ## Observability and Operational Signals
 

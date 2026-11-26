@@ -1,5 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
+vi.mock("../../open-sse/utils/proxyFetch.js", () => ({ proxyAwareFetch: vi.fn() }));
+
 // Keep ZcodeApiError real so instanceof/kind checks work in the maintenance module.
 vi.mock("open-sse/services/usage/glmZcode.js", async () => {
   const { ZcodeApiError } = await vi.importActual("open-sse/services/usage/glmZcode.js");
@@ -112,7 +114,7 @@ describe("glm zcode maintenance", () => {
     expect(fetchZcodePlanBalance).not.toHaveBeenCalled();
   });
 
-  it("enriches quotas with weekend buckets and reset counts", async () => {
+  it("enriches quotas with all active plan buckets and reset counts", async () => {
     fetchZcodePlanBalance.mockResolvedValue({
       serverTime: null,
       plans: [
@@ -135,8 +137,10 @@ describe("glm zcode maintenance", () => {
       proxyOptions: null,
     });
     expect(fetchZcodePlanBalance.mock.calls[0][0]).not.toHaveProperty("apiKey");
-    expect(Object.keys(result.quotas)).toEqual(["Weekend · GLM-5.3-Flash"]);
-    expect(result.quotas["Weekend · GLM-5.3-Flash"]).toEqual({
+    expect(Object.values(result.quotas).map((quota) => quota.name)).toEqual(["Weekend · GLM-5.3-Flash", "Pro Upgrade · GLM-5.3"]);
+    expect(Object.values(result.quotas)[1]).toMatchObject({ total: 100, used: 10, remaining: 90 });
+    expect(Object.values(result.quotas)[0]).toEqual({
+      name: "Weekend · GLM-5.3-Flash",
       used: 1000,
       total: 300000000,
       remaining: 299999000,
@@ -149,7 +153,11 @@ describe("glm zcode maintenance", () => {
     expect(result.zcode.resets.fiveHour).toEqual({ count: 1, soonestExpireAt: 1700000000000 });
     expect(result.zcode.resets.week).toEqual({ count: 0, soonestExpireAt: null });
     expect(result.zcode.codingPlan).toEqual({
-      balance: { status: "available", activeWeekendBucketCount: 1, error: null },
+      plans: [
+        { name: "ZCode Weekend Build", status: "active", effectiveAt: null, endsAt: null, models: [] },
+        { name: "Pro Upgrade", status: "active", effectiveAt: null, endsAt: null, models: [] },
+      ],
+      balance: { status: "available", activeBucketCount: 2, activeWeekendBucketCount: 1, error: null },
       gate: {
         nextOpportunityAt: NOW + 300000,
         nextClaimCheckAt: NOW + 1800000,
@@ -159,18 +167,202 @@ describe("glm zcode maintenance", () => {
     expect(result.zcode.sessionExpired).toBe(false);
   });
 
-  it("reports an available coding plan balance when there are no weekend buckets", async () => {
+  it("reports an available empty balance when there are no active plans", async () => {
     db.connection = makeConnection({ zcodeNextOpportunityAt: NOW + 10000000, zcodeNextClaimCheckAt: NOW + 10000000 });
 
     const result = await runGlmZcodeMaintenance(db.connection);
 
     expect(result.zcode.codingPlan).toEqual({
-      balance: { status: "available", activeWeekendBucketCount: 0, error: null },
+      plans: [],
+      balance: { status: "available", activeBucketCount: 0, activeWeekendBucketCount: 0, error: null },
       gate: {
         nextOpportunityAt: NOW + 10000000,
         nextClaimCheckAt: NOW + 10000000,
       },
     });
+  });
+
+  // Sanitized live billing/balance response, through the REAL client mapper.
+  const liveBalance = {
+    server_time: 1795095201,
+    plans: [{
+      name: "ZCODE GLOBAL BUILD", status: "active", plan_id: "zcode-v3-start-plan-1119",
+      starts_at: 1795094303, ends_at: 1795136400,
+      entitlements: [{ show_name: "GLM-5.3-Flash", period: "one_time", effective_at: 1795100400 }],
+    }],
+    balances: [],
+  };
+
+  async function useLiveBalance(data = liveBalance) {
+    const actual = await vi.importActual("open-sse/services/usage/glmZcode.js");
+    const { proxyAwareFetch } = await import("../../open-sse/utils/proxyFetch.js");
+    proxyAwareFetch.mockResolvedValueOnce(new Response(JSON.stringify({ code: 0, data }), {
+      headers: { "Content-Type": "application/json" },
+    }));
+    fetchZcodePlanBalance.mockResolvedValueOnce(await actual.fetchZcodePlanBalance({
+      zcodeJwt: "test-jwt", deviceMid: "test-device",
+    }));
+  }
+
+  it("shows the live non-Weekend plan pending despite empty balances and local clock skew", async () => {
+    vi.setSystemTime(Date.parse("2026-11-21T00:00:00Z"));
+    await useLiveBalance();
+
+    const result = await runGlmZcodeMaintenance(db.connection);
+
+    expect(result.quotas).toEqual({});
+    expect(result.zcode.codingPlan.plans).toEqual([{
+      name: "ZCODE GLOBAL BUILD", status: "pending", effectiveAt: "2026-11-19T15:00:00.000Z",
+      endsAt: "2026-11-20T01:00:00.000Z", models: ["GLM-5.3-Flash"],
+    }]);
+    expect(result.zcode.codingPlan.balance).toMatchObject({ status: "available", activeBucketCount: 0, activeWeekendBucketCount: 0 });
+    expect(result.zcode.claim.available).toBe(false);
+  });
+
+  it("marks a due scheduled entitlement refreshable until its bucket arrives", async () => {
+    await useLiveBalance({ ...liveBalance, server_time: 1795100400 });
+    const result = await runGlmZcodeMaintenance(db.connection);
+    expect(result.zcode.codingPlan.plans?.[0]).toMatchObject({ status: "refreshable", effectiveAt: "2026-11-19T15:00:00.000Z" });
+  });
+
+  it.each([0, "0", undefined])("treats immediate or absent effective_at (%s) as active, not refreshable", async (effective_at) => {
+    await useLiveBalance({ ...liveBalance, plans: [{ ...liveBalance.plans[0], entitlements: [{ effective_at }] }] });
+    const result = await runGlmZcodeMaintenance(db.connection);
+    expect(result.zcode.codingPlan.plans?.[0]).toMatchObject({ status: "active", effectiveAt: null });
+  });
+
+  it("uses the local clock when serverTime is invalid and reports the next future entitlement", async () => {
+    vi.setSystemTime(Date.parse("2026-11-19T14:00:00Z"));
+    await useLiveBalance({ ...liveBalance, server_time: "invalid", plans: [{ ...liveBalance.plans[0], entitlements: [
+      { effective_at: 1795104000 }, { effective_at: 0 }, { effective_at: 1795100400 },
+    ] }] });
+    const result = await runGlmZcodeMaintenance(db.connection);
+    expect(result.zcode.codingPlan.plans?.[0]).toMatchObject({ status: "pending", effectiveAt: "2026-11-19T15:00:00.000Z" });
+  });
+
+  it("displays non-Weekend quota and settles a due plan without enabling new auto-claims", async () => {
+    await useLiveBalance({ ...liveBalance, server_time: 1795100400, balances: [{
+      plan_id: liveBalance.plans[0].plan_id, bucket_id: "bucket-1", show_name: "GLM-5.3-Flash",
+      total_units: 100, used_units: 10, remaining_units: 90, expires_at: 1795136400,
+    }] });
+    fetchZcodeClaimPreview.mockResolvedValue({ plans: [{ name: "ZCODE GLOBAL BUILD", planId: liveBalance.plans[0].plan_id }] });
+    const result = await runGlmZcodeMaintenance(db.connection);
+    expect(Object.values(result.quotas)).toEqual([expect.objectContaining({
+      name: "ZCODE GLOBAL BUILD · GLM-5.3-Flash", used: 10, total: 100, remaining: 90,
+    })]);
+    expect(result.zcode.codingPlan.plans?.[0].status).toBe("active");
+    expect(result.zcode.codingPlan.balance).toMatchObject({ activeBucketCount: 1, activeWeekendBucketCount: 0 });
+    expect(claimZcodePlan).not.toHaveBeenCalled();
+    expect(result.zcode.claim.available).toBe(false);
+  });
+
+  it("excludes plans expired at server time even if their upstream status remains active", async () => {
+    await useLiveBalance({ ...liveBalance, server_time: 1795136400, balances: [{
+      plan_id: liveBalance.plans[0].plan_id, total_units: 100, remaining_units: 90,
+    }] });
+    const result = await runGlmZcodeMaintenance(db.connection);
+    expect(result.zcode.codingPlan.plans).toEqual([]);
+    expect(result.quotas).toEqual({});
+    expect(result.zcode.codingPlan.balance.activeBucketCount).toBe(0);
+  });
+
+  it.each([
+    [1795100399, 0, "refreshable"],
+    [1795100400, 0, "refreshable"],
+    [1795100401, 1, "active"],
+    [undefined, 1, "active"],
+  ])("filters bucket expiry %s against server time before deriving plan status", async (expires_at, count, status) => {
+    // The local clock is years behind; only the upstream reference is authoritative.
+    await useLiveBalance({ ...liveBalance, server_time: 1795100400,
+      plans: [{ ...liveBalance.plans[0], name: "ZCode Weekend Build" }],
+      balances: [{
+        plan_id: liveBalance.plans[0].plan_id, bucket_id: "expiring-bucket",
+        show_name: "GLM-5.3-Flash", total_units: 100, remaining_units: 90, expires_at,
+      }],
+    });
+    const result = await runGlmZcodeMaintenance(db.connection);
+    expect(Object.values(result.quotas)).toHaveLength(count);
+    expect(result.zcode.codingPlan.balance).toMatchObject({ activeBucketCount: count, activeWeekendBucketCount: count });
+    expect(result.zcode.codingPlan.plans).toEqual([expect.objectContaining({ status })]);
+  });
+
+  it("keeps inactive client instances to reject ambiguous buckets but accepts an exact active owner", async () => {
+    const payload = {
+      ...liveBalance,
+      server_time: 1795100400,
+      plans: [
+        { ...liveBalance.plans[0], user_plan_id: "expired-instance", status: " EXPIRED ", ends_at: 1795100300 },
+        { ...liveBalance.plans[0], user_plan_id: "active-instance" },
+      ],
+      balances: [{
+        plan_id: liveBalance.plans[0].plan_id, bucket_id: "ambiguous-bucket",
+        total_units: 999, remaining_units: 999, expires_at: 1795136400,
+      }],
+    };
+    await useLiveBalance(payload);
+    const ambiguous = await runGlmZcodeMaintenance(db.connection);
+    expect(ambiguous.quotas).toEqual({});
+    expect(ambiguous.zcode.codingPlan.balance.activeBucketCount).toBe(0);
+    expect(ambiguous.zcode.codingPlan.plans).toEqual([expect.objectContaining({ status: "refreshable" })]);
+
+    await useLiveBalance({ ...payload, balances: [
+      ...payload.balances,
+      { ...payload.balances[0], bucket_id: "exact-active", user_plan_id: "active-instance", total_units: 100 },
+      { ...payload.balances[0], bucket_id: "exact-expired", user_plan_id: "expired-instance", total_units: 200 },
+    ] });
+    const exact = await runGlmZcodeMaintenance(db.connection, null, { force: true });
+    expect(Object.values(exact.quotas).map((quota) => quota.total)).toEqual([100]);
+    expect(exact.zcode.codingPlan.balance.activeBucketCount).toBe(1);
+    expect(exact.zcode.codingPlan.plans).toEqual([expect.objectContaining({ status: "active" })]);
+  });
+
+  it("matches plan instances by userPlanId without leaking IDs or mixing expired instances", async () => {
+    fetchZcodePlanBalance.mockResolvedValue({
+      serverTime: NOW / 1000,
+      plans: [
+        { planId: "same-product", userPlanId: "expired-private-id", name: "Old", status: "active", endsAt: NOW / 1000 },
+        { planId: "same-product", userPlanId: "active-private-id", name: "Current", status: "active", endsAt: NOW / 1000 + 60 },
+      ],
+      balances: [
+        { planId: "same-product", userPlanId: "expired-private-id", showName: "Model", totalUnits: 999 },
+        { planId: "same-product", userPlanId: "active-private-id", showName: "Model", totalUnits: 100 },
+      ],
+    });
+    const result = await runGlmZcodeMaintenance(db.connection);
+    expect(result.zcode.codingPlan.plans).toEqual([{
+      name: "Current", status: "active", effectiveAt: null, endsAt: "2023-11-14T22:14:20.000Z", models: [],
+    }]);
+    expect(Object.values(result.quotas).map((quota) => quota.total)).toEqual([100]);
+    expect(result.zcode.codingPlan.balance.activeBucketCount).toBe(1);
+    expect(JSON.stringify(result)).not.toContain("private-id");
+  });
+
+  it.each([true, false])("falls back to planId when only one side has userPlanId (plan side: %s)", async (planSide) => {
+    fetchZcodePlanBalance.mockResolvedValue({
+      plans: [{ planId: "p", userPlanId: planSide ? "instance" : null, name: "Global", status: "active" }],
+      balances: [{ planId: "p", userPlanId: planSide ? null : "instance", showName: "Model", totalUnits: 100 }],
+    });
+    const result = await runGlmZcodeMaintenance(db.connection);
+    expect(Object.values(result.quotas).map((quota) => quota.total)).toEqual([100]);
+    expect(result.zcode.codingPlan.balance.activeBucketCount).toBe(1);
+  });
+
+  it("preserves same-label buckets with stable distinct keys when their order changes", async () => {
+    const balance = {
+      plans: [{ planId: "p", name: "ZCode Weekend Build", status: "active" }],
+      balances: [
+        { planId: "p", bucketId: "first-bucket", showName: "Model", totalUnits: 100 },
+        { planId: "p", bucketId: "second-bucket", showName: "Model", totalUnits: 200 },
+      ],
+    };
+    fetchZcodePlanBalance.mockResolvedValue(balance);
+    const first = await runGlmZcodeMaintenance(db.connection);
+    expect(Object.values(first.quotas).map((quota) => quota.total)).toEqual([100, 200]);
+    expect(Object.values(first.quotas).map((quota) => quota.name)).toEqual(["Weekend · Model", "Weekend · Model"]);
+    expect(first.zcode.codingPlan.balance).toMatchObject({ activeBucketCount: 2, activeWeekendBucketCount: 2 });
+    fetchZcodePlanBalance.mockResolvedValue({ ...balance, balances: [...balance.balances].reverse() });
+    const second = await runGlmZcodeMaintenance(db.connection, null, { force: true });
+    expect(second.quotas).toEqual(first.quotas);
   });
 
   it("skips opportunity before epoch, calls when due", async () => {
@@ -377,7 +569,8 @@ describe("glm zcode maintenance", () => {
           endsAt: null,
         },
         codingPlan: {
-          balance: { status: "error", activeWeekendBucketCount: 0, error: "Plan balance is temporarily unavailable." },
+          plans: [],
+          balance: { status: "error", activeBucketCount: 0, activeWeekendBucketCount: 0, error: "Plan balance is temporarily unavailable." },
           gate: {
             nextOpportunityAt: NOW + 10000000,
             nextClaimCheckAt: NOW + 10000000,
@@ -414,6 +607,7 @@ describe("glm zcode maintenance", () => {
     expect(result.zcode.resets.week).toEqual({ count: 2, soonestExpireAt: NOW + 1000 });
     expect(result.zcode.codingPlan.balance).toEqual({
       status: "error",
+      activeBucketCount: 0,
       activeWeekendBucketCount: 0,
       error: "Plan balance is temporarily unavailable.",
     });
@@ -439,7 +633,8 @@ describe("glm zcode maintenance", () => {
 
     expect(fetchZcodePlanBalance).not.toHaveBeenCalled();
     expect(result.zcode.codingPlan).toEqual({
-      balance: { status: "unavailable", activeWeekendBucketCount: 0, error: null },
+      plans: [],
+      balance: { status: "unavailable", activeBucketCount: 0, activeWeekendBucketCount: 0, error: null },
       gate: {
         nextOpportunityAt: NOW + 111000,
         nextClaimCheckAt: NOW + 222000,

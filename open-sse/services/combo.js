@@ -7,7 +7,8 @@ import { unavailableResponse } from "../utils/error.js";
 import { getCapabilitiesForModel } from "../providers/capabilities.js";
 import { parseModel } from "./model.js";
 import { extractTextContent } from "../translator/formats/gemini.js";
-import { peekStreamForContent, reconstructStream, isNoRetryFinish } from "./emptyFailover.js";
+import { peekStreamForContent, reconstructStream } from "./emptyFailover.js";
+import { CLAUDE_STOP } from "../translator/schema/finishReasons.js";
 import {
   getStickyComboModel,
   setStickyComboModel,
@@ -325,7 +326,7 @@ export function isZeroContentResponse(data) {
   if (Array.isArray(data.content)) {
     const hasContent = data.content.some((c) => (c.type === "text" && c.text?.trim().length > 0) || c.type === "tool_use");
     const stopReason = data.stop_reason;
-    if (!hasContent && (!stopReason || stopReason === "in_progress" || stopReason === "incomplete")) {
+    if (!hasContent && (!stopReason || stopReason === "in_progress" || stopReason === "incomplete" || stopReason === CLAUDE_STOP.REFUSAL)) {
       return true;
     }
   }
@@ -338,7 +339,7 @@ export function isZeroContentResponse(data) {
  * @param {Object} options
  * @param {Object} options.body - Request body
  * @param {string[]} options.models - Array of model strings to try
- * @param {Function} options.handleSingleModel - Function to handle single model: (body, modelStr) => Promise<Response>
+ * @param {Function} options.handleSingleModel - Function to handle single model: (body, modelStr, { isLast }) => Promise<Response>
  * @param {Object} options.log - Logger object
  * @param {string} [options.comboName] - Name of the combo (for round-robin tracking)
  * @param {string} [options.comboStrategy] - Strategy: "fallback", "round-robin", or "smart"
@@ -349,6 +350,7 @@ export function isZeroContentResponse(data) {
  * @param {boolean} [options.sessionSticky=true] - Keep chosen model across session requests to retain prompt cache
  * @param {number} [options.confidenceThreshold=0.8] - Minimum confidence required for model switch (0-1)
  * @param {Function|null} [options.resolveSmartChoice=null] - Smart router resolver callback: (body, models) => Promise<{ choice, probabilities, confidence } | null>
+ * @param {{isLast: boolean}|null} [options.comboCandidate=null] - Whether a parent combo has more candidates after this nested combo
  * @returns {Promise<Response>}
  */
 export async function handleComboChat({
@@ -365,6 +367,7 @@ export async function handleComboChat({
   sessionSticky = true,
   confidenceThreshold = 0.8,
   resolveSmartChoice = null,
+  comboCandidate = null,
 }) {
   let rotatedModels = models;
   let activeStickyModel = null;
@@ -473,7 +476,8 @@ export async function handleComboChat({
     log.info("COMBO", `Trying model ${i + 1}/${rotatedModels.length}: ${modelStr}`);
 
     try {
-      const result = await handleSingleModel(body, modelStr);
+      const isLast = i === rotatedModels.length - 1;
+      const result = await handleSingleModel(body, modelStr, { isLast: isLast && comboCandidate?.isLast !== false });
       
       // Success (2xx). A 2xx is necessary but NOT sufficient: Gemini aborts (e.g.
       // MALFORMED_FUNCTION_CALL) still return 200 and stream empty content, which would
@@ -528,13 +532,11 @@ export async function handleComboChat({
           return peeked.response;
         }
 
-        // Empty generation. Fall through to the next candidate unless this is a legitimately
-        // empty class (content filter) or the last candidate — in which case return the
-        // (empty) response as-is, preserving prior behaviour rather than manufacturing a 5xx.
+        // An empty or filtered generation falls through unless it is the last candidate;
+        // return that final response as-is instead of manufacturing an error.
         const reasonLabel = peeked.finishReason || "no-content";
-        const isLast = i === rotatedModels.length - 1;
-        if (isNoRetryFinish(peeked.finishReason) || isLast) {
-          log.warn("COMBO", `Model ${modelStr} returned empty (${reasonLabel}) — ${isNoRetryFinish(peeked.finishReason) ? "no-retry class" : "last candidate"}, returning as-is`);
+        if (isLast) {
+          log.warn("COMBO", `Model ${modelStr} returned empty (${reasonLabel}) — last candidate, returning as-is`);
           return peeked.response;
         }
 
