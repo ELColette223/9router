@@ -152,6 +152,7 @@ import p155 from "./synthetic.js";
 import p156 from "./opendesign-go.js";
 import p157 from "./deeprelay.js";
 import p158 from "./qwencloud.js";
+import p159 from "./desearch.js";
 import p900 from "./deepinfra.js";
 export default [
   p0,
@@ -305,5 +306,6 @@ export default [
   p156,
   p157,
   p158,
+  p159,
   p900,
 ];
